@@ -4,13 +4,31 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 
 from app.api.deps import DB, CurrentUser, is_admin
-from app.models import FeedEvent, FeedType, Follow, Politician, RefreshToken, SurveyResponse
-from app.schemas import FeedItem, FollowOut, FollowPrefs, Page, UserOut, UserUpdate
-from app.services.feed import query_feed
-from app.services.presenters import politician_summary
+from app.models import (
+    FeedEvent,
+    FeedType,
+    Follow,
+    Politician,
+    RefreshToken,
+    SurveyResponse,
+    Vote,
+    VoteRecord,
+)
+from app.schemas import (
+    FeedItem,
+    FollowOut,
+    FollowPrefs,
+    Page,
+    UserOut,
+    UserUpdate,
+    VoteDetail,
+    VoteRecordOut,
+)
+from app.services.feed import decode_cursor, encode_cursor, query_feed
+from app.services.presenters import politician_summary, vote_out
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -133,6 +151,59 @@ async def feed(
     pols = await _politicians_by_id(db, {e.politician_id for e in events})
     return Page(
         items=[_feed_item(e, pols[e.politician_id]) for e in events if e.politician_id in pols],
+        next_cursor=next_cursor,
+    )
+
+
+@router.get("/feed/votes", response_model=Page[VoteDetail])
+async def feed_votes(
+    user: CurrentUser,
+    db: DB,
+    cursor: str | None = None,
+    limit: int = Query(15, ge=1, le=50),
+) -> Page[VoteDetail]:
+    """Votações em que algum seguido tem registro, da mais recente para a mais antiga.
+
+    Uma votação aparece uma vez só, e `records` traz apenas os seguidos com registro nela
+    (quem votou e quem faltou). Seguidos da outra casa não têm registro e ficam de fora.
+    """
+    ids = await followed_ids(db, user.id)
+    if not ids:
+        return Page(items=[], next_cursor=None)
+    mine = select(VoteRecord.vote_id).where(VoteRecord.politician_id.in_(ids))
+    q = select(Vote).where(Vote.id.in_(mine))
+    if cursor:
+        try:
+            t, last = decode_cursor(cursor)
+            last_id = uuid.UUID(last)
+        except ValueError as e:
+            raise HTTPException(400, "cursor inválido") from e
+        q = q.where(or_(Vote.voted_at < t, and_(Vote.voted_at == t, Vote.id < last_id)))
+    q = q.order_by(Vote.voted_at.desc(), Vote.id.desc()).limit(limit + 1)
+    votes = list((await db.execute(q)).scalars())
+    next_cursor = None
+    if len(votes) > limit:
+        votes = votes[:limit]
+        next_cursor = encode_cursor(votes[-1].voted_at, votes[-1].id)
+
+    rows = await db.execute(
+        select(VoteRecord, Politician)
+        .join(Politician, Politician.id == VoteRecord.politician_id)
+        .where(VoteRecord.vote_id.in_([v.id for v in votes]), VoteRecord.politician_id.in_(ids))
+        .order_by(Politician.parliamentary_name)
+    )
+    records: dict[uuid.UUID, list[VoteRecordOut]] = {v.id: [] for v in votes}
+    for r, p in rows.all():
+        records[r.vote_id].append(
+            VoteRecordOut(
+                politician=politician_summary(p),
+                choice=r.choice.value,
+                party_orientation=r.party_orientation,
+                is_followed=True,
+            )
+        )
+    return Page(
+        items=[VoteDetail(**vote_out(v).model_dump(), records=records[v.id]) for v in votes],
         next_cursor=next_cursor,
     )
 

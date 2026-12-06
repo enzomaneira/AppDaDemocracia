@@ -1,21 +1,25 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
-import { useFeed, useFollows } from "../api/hooks";
+import { useFeed, useFeedVotes, useFollows } from "../api/hooks";
 import type { FeedType } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { FeedItemCard } from "../components/FeedItemCard";
+import { FeedVoteCard } from "../components/FeedVoteCard";
 import { SurveyInvite } from "../components/SurveyInvite";
 import { Avatar } from "../components/PoliticianCard";
 import { Empty, ErrorBox, LoadMore, Loading, UpdatedAt } from "../components/States";
 import { beginVisit, isNew, sinceLabel } from "../lib/lastVisit";
 
-const FILTERS: [FeedType | "", string][] = [
-  ["", "Tudo"],
-  ["vote", "Votos"],
+// "votes" agrupa por votação (um cartão por votação); as demais abas listam um evento por político.
+type View = "votes" | Exclude<FeedType, "vote"> | "";
+
+const FILTERS: [View, string][] = [
+  ["votes", "Votações"],
   ["bill", "Proposições"],
   ["agenda", "Agenda"],
   ["news", "Notícias"],
+  ["", "Tudo"],
 ];
 
 export default function Home() {
@@ -58,11 +62,15 @@ function Welcome() {
 }
 
 function Feed() {
-  const [type, setType] = useState<FeedType | "">("");
+  const [view, setView] = useState<View>("votes");
   // Corte do selo de novidades: fixado ao abrir o Início, para não mudar enquanto a pessoa lê.
   const [since] = useState(() => beginVisit());
   const follows = useFollows();
-  const feed = useFeed(type, (follows.data?.length ?? 0) > 0);
+  const hasFollows = (follows.data?.length ?? 0) > 0;
+  const byVote = view === "votes";
+  const votes = useFeedVotes(hasFollows && byVote);
+  const events = useFeed(byVote ? "" : view, hasFollows && !byVote);
+  const feed = byVote ? votes : events;
 
   if (follows.isLoading) return <Loading />;
   if (follows.error) return <ErrorBox error={follows.error} />;
@@ -77,11 +85,19 @@ function Feed() {
     );
   }
 
-  const items = feed.data?.pages.flatMap((p) => p.items) ?? [];
-  const fresh = items.filter((i) => isNew(i.occurred_at, since));
-  const withNews = new Set(fresh.map((i) => i.politician.id));
+  const voteItems = votes.data?.pages.flatMap((p) => p.items) ?? [];
+  const eventItems = events.data?.pages.flatMap((p) => p.items) ?? [];
+  const freshVotes = voteItems.filter((v) => isNew(v.voted_at, since));
+  const freshEvents = eventItems.filter((i) => isNew(i.occurred_at, since));
+  const total = byVote ? voteItems.length : eventItems.length;
+  const fresh = byVote ? freshVotes.length : freshEvents.length;
+  const withNews = new Set(
+    byVote
+      ? freshVotes.flatMap((v) => v.records.map((r) => r.politician.id))
+      : freshEvents.map((i) => i.politician.id),
+  );
   // Se tudo o que já carregou é novo e ainda há páginas, o total pode ser maior.
-  const more = fresh.length === items.length && feed.hasNextPage ? "+" : "";
+  const more = fresh === total && feed.hasNextPage ? "+" : "";
   return (
     <div className="flex flex-col gap-4">
       <SurveyInvite />
@@ -123,9 +139,9 @@ function Feed() {
           <button
             key={value}
             role="tab"
-            aria-selected={type === value}
-            onClick={() => setType(value)}
-            className={`btn min-h-9 shrink-0 rounded-full px-4 ${type === value ? "bg-marca text-white" : "btn-secondary"}`}
+            aria-selected={view === value}
+            onClick={() => setView(value)}
+            className={`btn min-h-9 shrink-0 rounded-full px-4 ${view === value ? "bg-marca text-white" : "btn-secondary"}`}
           >
             {label}
           </button>
@@ -137,20 +153,23 @@ function Feed() {
         <Loading />
       ) : feed.error ? (
         <ErrorBox error={feed.error} />
-      ) : items.length === 0 ? (
+      ) : total === 0 ? (
         <Empty title="Nada por aqui ainda">Novidades aparecem depois da sincronização diária com as fontes oficiais.</Empty>
       ) : (
         <>
-          {since && fresh.length > 0 && (
+          {since && fresh > 0 && (
             <p className="text-sm font-semibold" role="status">
-              {fresh.length}
-              {more} {fresh.length === 1 && !more ? "novidade" : "novidades"} {sinceLabel(since)}
+              {fresh}
+              {more} {fresh === 1 && !more ? "novidade" : "novidades"} {sinceLabel(since)}
             </p>
           )}
           <ul className="flex flex-col gap-3">
-            {items.map((i) => (
-              <FeedItemCard key={i.id} item={i} isNew={isNew(i.occurred_at, since)} />
-            ))}
+            {byVote
+              ? voteItems.map((v, i) => (
+                  // A primeira votação já vem aberta; as demais, recolhidas.
+                  <FeedVoteCard key={v.id} vote={v} defaultOpen={i === 0} isNew={isNew(v.voted_at, since)} />
+                ))
+              : eventItems.map((i) => <FeedItemCard key={i.id} item={i} isNew={isNew(i.occurred_at, since)} />)}
           </ul>
         </>
       )}

@@ -102,6 +102,12 @@ export const useFeed = (type: FeedType | "", enabled: boolean) =>
     infinite<FeedItem>(["feed", type], (cursor) => `/me/feed${toQuery({ type, cursor })}`, enabled),
   );
 
+/** Votações em que os seguidos têm registro: uma por cartão, com o voto de cada seguido. */
+export const useFeedVotes = (enabled: boolean) =>
+  useInfiniteQuery(
+    infinite<VoteDetail>(["feed", "votes"], (cursor) => `/me/feed/votes${toQuery({ cursor })}`, enabled),
+  );
+
 export const useNews = (politician: string, enabled: boolean) =>
   useInfiniteQuery(
     infinite<NewsItem>(["news", politician], (cursor) => `/news${toQuery({ politician, cursor })}`, enabled),
